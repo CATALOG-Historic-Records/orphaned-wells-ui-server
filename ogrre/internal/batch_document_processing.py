@@ -1073,3 +1073,138 @@ def _parse_api_number(filename):
     except Exception:
         _log.info("unable to parse api number")
         return None
+
+
+def run_splitter_document_processor(
+    uploaded_filenames,
+    splitter_processor,
+    bucket_name=None,
+    group_name=None,
+):
+    """
+    Runs GoogleDocumentProcessor from the installed doc-processors package
+    exclusively on the newly uploaded files (files_to_run=uploaded_filenames,
+    require_explicit_files=True), ignoring all previously uploaded files in the bucket.
+    """
+    import tempfile
+    from google_document_processor import GoogleDocumentProcessor
+    from ogrre.internal.document_ai_client import _resolve_document_ai_service_account_path
+
+    valid_files = [
+        os.path.basename(f.strip())
+        for f in (uploaded_filenames or [])
+        if isinstance(f, str) and f.strip()
+    ]
+    if not valid_files:
+        raise ValueError(
+            "uploaded_filenames must be a non-empty list of filenames to run the splitter processor."
+        )
+
+    project_id = str(os.getenv("PROJECT_ID") or "").strip()
+    if not project_id:
+        raise ValueError("PROJECT_ID environment variable is required to run the splitter processor.")
+    location = str(os.getenv("LOCATION") or "us").strip()
+
+    credential_path = (
+        _resolve_document_ai_service_account_path()
+        or storage_api._resolve_service_account_path()
+        or ""
+    )
+    if credential_path and not os.path.isfile(credential_path):
+        credential_path = ""
+
+    resolved_bucket = (
+        (bucket_name or "").strip()
+        or os.getenv("SPLITTER_BUCKET_NAME", "texas_rrc").strip()
+        or "texas_rrc"
+    )
+    if group_name is None:
+        resolved_group = os.getenv("SPLITTER_GROUP_NAME", "T-1").strip() or None
+    else:
+        resolved_group = group_name.strip("/") or None
+
+    file_extension = os.getenv("SPLITTER_FILE_EXTENSION", ".pdf").strip() or ".pdf"
+    max_batch_size = int(os.getenv("SPLITTER_MAX_BATCH_SIZE", "5000"))
+    field_mask = (
+        os.getenv("SPLITTER_FIELD_MASK", "text,entities,pages.pageNumber").strip()
+        or "text,entities,pages.pageNumber"
+    )
+
+    processor_name = (
+        (splitter_processor or {}).get("Processor Name")
+        or (splitter_processor or {}).get("name")
+        or "Texas_RRC_Splitter"
+    )
+    processor_id = str(
+        (splitter_processor or {}).get("Processor ID")
+        or (splitter_processor or {}).get("processorId")
+        or ""
+    ).strip()
+    processor_version_id = str(
+        (splitter_processor or {}).get("Model ID")
+        or (splitter_processor or {}).get("modelId")
+        or ""
+    ).strip()
+    processor_labels = (splitter_processor or {}).get("processor_labels") or []
+
+    if not processor_id:
+        raise ValueError(f"Splitter processor '{processor_name}' is missing a Processor ID.")
+
+    _log.info(
+        "Starting GoogleDocumentProcessor splitter '%s' (id=%s, version=%s) on bucket='%s', group='%s' for explicit files=%s",
+        processor_name,
+        processor_id,
+        processor_version_id,
+        resolved_bucket,
+        resolved_group,
+        valid_files,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="ogrre_splitter_") as local_out_dir:
+        doc_processor = GoogleDocumentProcessor(
+            name="OGRRESplitterProcessor",
+            credential_path=credential_path,
+            project_id=project_id,
+            bucket_name=resolved_bucket,
+            processor_name=processor_name,
+            processor_id=processor_id,
+            processor_version_id=processor_version_id,
+            group_name=resolved_group,
+            processor_type="splitter",
+            file_extension=file_extension,
+            location=location,
+            use_preprocessed_docs=False,
+            max_batch_size=max_batch_size,
+            local_out_dir=local_out_dir,
+            prev_processor_name=None,
+            label_from_prev_processor=None,
+            files_to_run=valid_files,
+            files_to_skip=None,
+            require_explicit_files=True,
+            update_files_to_skip_by_local=False,
+            update_files_to_skip_by_cloud=False,
+            field_mask=field_mask,
+            processor_labels=processor_labels,
+            configure_root_logger=False,
+        )
+
+        doc_processor.batch_process_documents_with_auto_batching(
+            deactivate_processor=True,
+            require_explicit_files=True,
+        )
+        doc_processor.split_documents(require_explicit_files=True)
+
+    _log.info(
+        "Completed GoogleDocumentProcessor splitter '%s' for files=%s",
+        processor_name,
+        valid_files,
+    )
+    return {
+        "processor_name": processor_name,
+        "processor_id": processor_id,
+        "processor_version_id": processor_version_id,
+        "bucket_name": resolved_bucket,
+        "group_name": resolved_group,
+        "files_processed": valid_files,
+    }
+

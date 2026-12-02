@@ -177,6 +177,37 @@ async def upload_files(
     return urls
 
 
+async def upload_splitter_files(
+    file_bytes_list,
+    file_names,
+    bucket_name="texas_rrc",
+    folder="Original Documents/T-1",
+):
+    """
+    Uploads one or more splitter input documents directly to the target GCS bucket/folder
+    (e.g., gs://texas_rrc/Original Documents/T-1/<file_name>).
+    """
+    if _is_local():
+        raise ValueError(
+            "Splitter document upload requires Google Cloud Storage (STORAGE_BACKEND=google)."
+        )
+
+    urls = []
+    clean_folder = (folder or "").strip("/")
+    for file_name, file_bytes in zip(file_names, file_bytes_list):
+        url = await _async_upload_to_bucket(
+            file_name,
+            file_bytes,
+            folder=clean_folder,
+            bucket_name=bucket_name,
+        )
+        _log.info(
+            f"uploaded splitter document to gs://{bucket_name}/{clean_folder}/{file_name}: {url}"
+        )
+        urls.append(f"gs://{bucket_name}/{clean_folder}/{file_name}")
+    return urls
+
+
 async def _async_upload_to_bucket(
     blob_name,
     file_obj,

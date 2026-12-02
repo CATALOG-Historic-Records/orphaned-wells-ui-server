@@ -558,6 +558,32 @@ class DataManager:
             processor_list = DEFAULT_PROCESSORS
         return processor_list
 
+    def createSplittersList(self, user=None):
+        collaborator = self.getCollaboratorForUser(user)
+        _log.info(f"creating splitter processor list for {collaborator}")
+        if not hasattr(processor_api, "get_splitter_list"):
+            _log.warning(
+                "Installed ogrre_data_cleaning package does not expose processor_api.get_splitter_list"
+            )
+            return []
+        return processor_api.get_splitter_list(collaborator) or []
+
+    def getSplitterById(self, google_id=None, user=None):
+        if not google_id:
+            return None
+        for splitter in self.createSplittersList(user):
+            if splitter.get("Processor ID") == google_id or splitter.get("processorId") == google_id:
+                return splitter
+        return None
+
+    def getSplitterByName(self, processor_name=None, user=None):
+        if not processor_name:
+            return None
+        for splitter in self.createSplittersList(user):
+            if splitter.get("Processor Name") == processor_name or splitter.get("name") == processor_name:
+                return splitter
+        return None
+
     ## lock functions
     def lockRecord(self, record_id, user, release_previous_record=True):
         _log.info(f"{user} locking {record_id}")
@@ -2854,11 +2880,13 @@ class DataManager:
 
     def fetchProcessors(self, user):
         processor_list = self.createProcessorsList(user)
+        splitter_list = self.createSplittersList(user)
         return {
             "USE_DB_SCHEMAS": USE_DB_SCHEMAS,
             "USE_DB_PROCESSORS": USE_DB_PROCESSORS,
             "collaborator": self.getCollaboratorForUser(user),
             "processor_list": processor_list,
+            "splitter_list": splitter_list,
         }
 
     def fetchRoles(self, role_categories):
