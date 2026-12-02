@@ -91,8 +91,20 @@ jobs:
         if: steps.needed.outputs.value == 'true'
         run: |
           python3 deployment/ci/terraform_ci.py current
-          terraform -chdir=deployment/terraform fmt -check -recursive
-          terraform -chdir=deployment/terraform validate
+          unformatted=()
+          while IFS= read -r tf_file; do
+            if ! terraform fmt -check -diff "$tf_file"; then
+              unformatted+=("$tf_file")
+            fi
+          done < <(git ls-files 'deployment/terraform/*.tf' 'deployment/terraform/**/*.tf')
+          if [ "${#unformatted[@]}" -gt 0 ]; then
+            echo "::error::Terraform formatting check failed for: ${unformatted[*]}. Run 'terraform -chdir=deployment/terraform fmt -recursive' to fix."
+            exit 1
+          fi
+          if ! terraform -chdir=deployment/terraform validate; then
+            echo "::error::Terraform configuration validation failed."
+            exit 1
+          fi
       - name: Generate Terraform plan
         id: plan
         if: steps.needed.outputs.value == 'true'

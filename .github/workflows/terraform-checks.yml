@@ -77,8 +77,15 @@ jobs:
           mode: validate
       - name: Check Terraform formatting and validate configuration
         run: |
-          terraform -chdir=deployment/terraform fmt -check -recursive
-          terraform -chdir=deployment/terraform validate
+          if ! output="$(terraform -chdir=deployment/terraform fmt -check -diff -recursive 2>&1)"; then
+            printf '%s\n' "$output"
+            echo "::error::Terraform formatting check failed. Run 'terraform -chdir=deployment/terraform fmt -recursive' to format the files listed above."
+            exit 1
+          fi
+          if ! terraform -chdir=deployment/terraform validate; then
+            echo "::error::Terraform configuration validation failed."
+            exit 1
+          fi
 
   kubernetes:
     name: Check Kubernetes manifest
