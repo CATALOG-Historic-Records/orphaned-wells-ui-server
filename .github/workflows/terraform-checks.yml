@@ -77,9 +77,14 @@ jobs:
           mode: validate
       - name: Check Terraform formatting and validate configuration
         run: |
-          if ! output="$(terraform -chdir=deployment/terraform fmt -check -diff -recursive 2>&1)"; then
-            printf '%s\n' "$output"
-            echo "::error::Terraform formatting check failed. Run 'terraform -chdir=deployment/terraform fmt -recursive' to format the files listed above."
+          unformatted=()
+          while IFS= read -r tf_file; do
+            if ! terraform fmt -check -diff "$tf_file"; then
+              unformatted+=("$tf_file")
+            fi
+          done < <(git ls-files 'deployment/terraform/*.tf' 'deployment/terraform/**/*.tf')
+          if [ "${#unformatted[@]}" -gt 0 ]; then
+            echo "::error::Terraform formatting check failed for: ${unformatted[*]}. Run 'terraform -chdir=deployment/terraform fmt -recursive' to fix."
             exit 1
           fi
           if ! terraform -chdir=deployment/terraform validate; then
