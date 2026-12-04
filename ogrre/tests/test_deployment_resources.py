@@ -730,3 +730,118 @@ def test_tfvars_hydration_and_frontend_backend_url_defaults(tmp_path):
     gke_tf = (backend_root / "deployment/terraform/gke.tf").read_text()
     assert 'resource "google_dns_record_set" "frontend_a"' in gke_tf
     assert 'resource "google_dns_record_set" "frontend_aaaa"' in gke_tf
+
+
+def test_set_deployment_image_handles_new_branch_and_sync_merge(tmp_path):
+    workflow_path = (
+        Path(__file__).resolve().parents[2]
+        / ".github/workflows/deploy-k8s-dispatch.yml"
+    )
+    workflow = yaml.safe_load(workflow_path.read_text())
+    script = next(
+        step["run"]
+        for step in workflow["jobs"]["deploy"]["steps"]
+        if step.get("id") == "image"
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "CI test"], cwd=repo, check=True)
+
+    (repo / "file.txt").write_text("base\n")
+    subprocess.run(["git", "add", "file.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+
+    subprocess.run(["git", "checkout", "-qb", "feature"], cwd=repo, check=True)
+    (repo / "file.txt").write_text("feature\n")
+    subprocess.run(["git", "commit", "-qam", "feature commit"], cwd=repo, check=True)
+
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "merge", "--no-ff", "-qm", "Merge PR into main", "feature"],
+        cwd=repo,
+        check=True,
+    )
+    main_merge_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+
+    # Only main_merge_sha has a built Docker image on Docker Hub
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker_stub = bin_dir / "docker"
+    docker_stub.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "login" ]; then exit 0; fi\n'
+        'if [ "$1" = "manifest" ] && [ "$2" = "inspect" ]; then\n'
+        f'  [ "$3" = "example/server:{main_merge_sha}" ] && exit 0\n'
+        "  exit 1\n"
+        "fi\n"
+        "exit 1\n"
+    )
+    docker_stub.chmod(0o755)
+
+    output = tmp_path / "github-output"
+
+    # Case 1: Brand-new collaborator branch pointing directly at main_merge_sha
+    output.write_text("")
+    subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script],
+        cwd=repo,
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "DEPLOY_ENV": "wv",
+            "IMAGE_NAME": "example/server",
+            "IMAGE_TAG": "auto",
+            "GITHUB_SHA": main_merge_sha,
+            "DOCKERHUB_USERNAME": "user",
+            "DOCKERHUB_ACCESS_TOKEN": "token",
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    out1 = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert out1["image_tag"] == main_merge_sha
+
+    # Case 2: Collaborator branch updated via a Sync main -> wv merge commit
+    subprocess.run(["git", "checkout", "-qb", "wv", "HEAD~1"], cwd=repo, check=True)
+    (repo / "collab.txt").write_text("collab\n")
+    subprocess.run(["git", "add", "collab.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "collab commit"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "merge", "--no-ff", "-qm", "Sync main -> wv", "main"],
+        cwd=repo,
+        check=True,
+    )
+    sync_merge_sha = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True
+    ).strip()
+
+    output.write_text("")
+    subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script],
+        cwd=repo,
+        env={
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "DEPLOY_ENV": "wv",
+            "IMAGE_NAME": "example/server",
+            "IMAGE_TAG": "auto",
+            "GITHUB_SHA": sync_merge_sha,
+            "DOCKERHUB_USERNAME": "user",
+            "DOCKERHUB_ACCESS_TOKEN": "token",
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    out2 = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert out2["image_tag"] == main_merge_sha

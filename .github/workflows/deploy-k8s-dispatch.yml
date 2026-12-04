@@ -13,6 +13,7 @@ on:
           - newts
           - osage
           - rrc
+          - wv
       IMAGE_TAG:
         description: Existing Docker image tag to deploy, or auto to deploy the tested SHA for this ref
         required: true
@@ -124,15 +125,22 @@ jobs:
             echo "::warning::Deploying mutable image tag 'latest'. This should be used only as an explicit override because replacement pods may pull a newer digest later."
           fi
 
+          echo "$DOCKERHUB_ACCESS_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+
           if [ "$requested_tag" = "auto" ]; then
             parents="$(git show -s --format=%P "$GITHUB_SHA")"
             parent_count="$(wc -w <<< "$parents" | tr -d ' ')"
 
-            # Collaborator branches are usually updated by merging main into
-            # the collaborator branch. In that case the second parent is the
-            # main commit that staging built and tested.
+            # A newly created (or fast-forwarded) collaborator branch points
+            # directly at a main commit that already has a built image. When a
+            # collaborator branch is updated via a Sync main -> <collab> merge
+            # commit, the second parent is the main commit with the built image.
             if [ "$DEPLOY_ENV" != "staging" ] && [ "$parent_count" -ge 2 ]; then
-              resolved_tag="$(awk '{print $2}' <<< "$parents")"
+              if docker manifest inspect "${IMAGE_NAME}:${GITHUB_SHA}" > /dev/null 2>&1; then
+                resolved_tag="$GITHUB_SHA"
+              else
+                resolved_tag="$(awk '{print $2}' <<< "$parents")"
+              fi
             else
               resolved_tag="$GITHUB_SHA"
             fi
@@ -146,7 +154,6 @@ jobs:
           fi
 
           image="${IMAGE_NAME}:${resolved_tag}"
-          echo "$DOCKERHUB_ACCESS_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
           if ! docker manifest inspect "$image" > /dev/null; then
             echo "::error::Docker image does not exist: ${image}"
             exit 1
