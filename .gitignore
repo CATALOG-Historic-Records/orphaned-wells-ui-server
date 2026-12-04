@@ -18,6 +18,7 @@ deployment/secrets/
 *.tfstate
 *.tfstate.*
 *.tfvars
+*.tfvars.bak
 .terraform
 
 github-deploy-targets.json
