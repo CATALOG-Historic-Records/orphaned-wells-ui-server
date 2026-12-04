@@ -13,6 +13,7 @@ on:
           - newts
           - osage
           - rrc
+          - wv
       IMAGE_TAG:
         description: Existing Docker image tag to deploy, or auto to deploy the tested SHA for this ref
         required: true
