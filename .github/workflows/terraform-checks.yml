@@ -77,8 +77,20 @@ jobs:
           mode: validate
       - name: Check Terraform formatting and validate configuration
         run: |
-          terraform -chdir=deployment/terraform fmt -check -recursive
-          terraform -chdir=deployment/terraform validate
+          unformatted=()
+          while IFS= read -r tf_file; do
+            if ! terraform fmt -check -diff "$tf_file"; then
+              unformatted+=("$tf_file")
+            fi
+          done < <(git ls-files 'deployment/terraform/*.tf' 'deployment/terraform/**/*.tf')
+          if [ "${#unformatted[@]}" -gt 0 ]; then
+            echo "::error::Terraform formatting check failed for: ${unformatted[*]}. Run 'terraform -chdir=deployment/terraform fmt -recursive' to fix."
+            exit 1
+          fi
+          if ! terraform -chdir=deployment/terraform validate; then
+            echo "::error::Terraform configuration validation failed."
+            exit 1
+          fi
 
   kubernetes:
     name: Check Kubernetes manifest
