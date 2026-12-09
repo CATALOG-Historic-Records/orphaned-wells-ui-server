@@ -40,6 +40,26 @@ jobs:
             const repo = context.repo.repo;
             const base = process.env.BASE_BRANCH;
 
+            let comparison;
+            try {
+              comparison = await github.rest.repos.compareCommitsWithBasehead({
+                owner,
+                repo,
+                basehead: `${base}...main`,
+              });
+            } catch (error) {
+              if (error.status === 404) {
+                core.info(`Branch '${base}' does not exist yet; skipping sync PR.`);
+                return;
+              }
+              throw error;
+            }
+
+            if (comparison.data.ahead_by === 0) {
+              core.info(`Branch '${base}' is already up to date with main; skipping sync PR.`);
+              return;
+            }
+
             const head = `${owner}:main`;
 
             const existing = await github.rest.pulls.list({
