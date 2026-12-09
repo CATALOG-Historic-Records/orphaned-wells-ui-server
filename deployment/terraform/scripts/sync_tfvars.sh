@@ -86,9 +86,15 @@ push_tfvars() {
     exit 1
   fi
 
-  if command -v terraform >/dev/null 2>&1; then
+  if command -v terraform >/dev/null 2>&1 && terraform version >/dev/null 2>&1; then
     echo "Formatting ${TARGET_FILE} with terraform fmt..."
-    terraform fmt "${TARGET_FILE}" >/dev/null 2>&1 || true
+    if ! fmt_output="$(terraform fmt "${TARGET_FILE}" 2>&1)"; then
+      echo "ERROR: Failed to format ${TARGET_FILE} with 'terraform fmt' (check for HCL syntax errors):" >&2
+      printf '%s\n' "${fmt_output}" >&2
+      exit 1
+    fi
+  else
+    echo "Note: Working terraform CLI not found locally; skipping 'terraform fmt' before upload."
   fi
 
   require_gcloud
@@ -148,9 +154,12 @@ sync_secret() {
     exit 1
   fi
 
-  if command -v terraform >/dev/null 2>&1; then
-    echo "Ensuring canonical formatting with terraform fmt..."
-    terraform fmt "${TMP_REMOTE}" >/dev/null 2>&1 || true
+  if command -v terraform >/dev/null 2>&1 && terraform version >/dev/null 2>&1; then
+    if ! fmt_output="$(terraform fmt -write=false "${TMP_REMOTE}" 2>&1 >/dev/null)"; then
+      echo "ERROR: Remote ${GCS_PATH} contains invalid HCL syntax:" >&2
+      printf '%s\n' "${fmt_output}" >&2
+      exit 1
+    fi
   fi
 
   echo "Updating GitHub secret PROD_TERRAFORM_TFVARS in repo ${GH_REPO}..."
