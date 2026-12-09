@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 from contextlib import nullcontext
@@ -496,3 +497,76 @@ def test_reconciliation_result_cannot_convert_failure_to_success(
         },
     )
     assert (result.returncode == 0) == success
+
+
+def test_plan_formatting_step_ignores_untracked_tfvars_and_reports_clear_errors(
+    tmp_path,
+):
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/terraform-apply.yml").read_text()
+    )
+    step = next(
+        s
+        for s in workflow["jobs"]["plan"]["steps"]
+        if s.get("name") == "Verify current Terraform configuration and formatting"
+    )
+    script = step["run"]
+
+    repo = tmp_path / "repo"
+    tf_dir = repo / "deployment/terraform"
+    ci_dir = repo / "deployment/ci"
+    tf_dir.mkdir(parents=True)
+    ci_dir.mkdir(parents=True)
+    (ci_dir / "terraform_ci.py").write_text("")
+    (tf_dir / "main.tf").write_text("formatted = true\n")
+    (tf_dir / "terraform.tfvars").write_text("rrc = {}\nwv = {}\n")
+
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "CI test"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "deployment/terraform/main.tf"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_tf = bin_dir / "terraform"
+    fake_tf.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "fmt" ]; then\n'
+        '  target="${@: -1}"\n'
+        '  if [[ "$target" == *"tfvars"* ]] || grep -q "unformatted" "$target" 2>/dev/null; then\n'
+        '    echo "$target"\n'
+        "    exit 3\n"
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    fake_tf.chmod(0o755)
+
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    ok = subprocess.run(
+        ["bash", "-e", "-c", script],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert (tf_dir / "terraform.tfvars").read_text() == "rrc = {}\nwv = {}\n"
+
+    (tf_dir / "main.tf").write_text("unformatted = true\n")
+    failed = subprocess.run(
+        ["bash", "-e", "-c", script],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert failed.returncode != 0
+    assert (
+        "::error::Terraform formatting check failed for: deployment/terraform/main.tf"
+        in failed.stdout
+    )
