@@ -1073,3 +1073,334 @@ def _parse_api_number(filename):
     except Exception:
         _log.info("unable to parse api number")
         return None
+
+
+def _build_splitter_output_zip(
+    local_out_dir,
+    valid_files,
+    resolved_bucket,
+    resolved_group,
+    processor_name,
+    processor_id,
+    processor_version_id,
+    file_extension,
+    zip_path,
+):
+    """Build a ZIP archive organized into <doc_type>/ folders for the split outputs
+    of `valid_files`, preserving whatever classification label the splitter assigned.
+    """
+    import json
+    import zipfile
+    from collections import defaultdict
+    from pathlib import Path
+
+    results_dir = Path(local_out_dir)
+    json_by_stem = {p.stem: p for p in results_dir.rglob("*.json")}
+
+    document_type_counts = defaultdict(int)
+    archived_files = []
+    missing_blobs = []
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for uploaded_name in valid_files:
+            orig_stem = Path(uploaded_name).stem
+            json_path = json_by_stem.get(orig_stem)
+            if not json_path or not json_path.is_file():
+                _log.warning(
+                    "No splitter JSON output found in %s for uploaded file '%s'",
+                    local_out_dir,
+                    uploaded_name,
+                )
+                continue
+
+            with open(json_path, "r", encoding="utf-8") as jf:
+                splitter_results = json.load(jf)
+
+            if not isinstance(splitter_results, dict):
+                continue
+
+            doc_type_counter = defaultdict(int)
+            for doc_info in splitter_results.values():
+                if not isinstance(doc_info, dict) or "type" not in doc_info:
+                    continue
+                doc_type = str(doc_info["type"])
+                doc_type_counter[doc_type] += 1
+                occurrence_num = doc_type_counter[doc_type]
+
+                output_filename = (
+                    f"{orig_stem}_{doc_type}_{occurrence_num:04d}{file_extension}"
+                )
+                if resolved_group:
+                    gcs_blob_path = (
+                        f"Split Documents/{resolved_group}/{processor_name}/"
+                        f"{doc_type}/{output_filename}"
+                    )
+                else:
+                    gcs_blob_path = (
+                        f"Split Documents/{processor_name}/{doc_type}/{output_filename}"
+                    )
+
+                try:
+                    pdf_bytes = storage_api.download_file_bytes(
+                        gcs_blob_path,
+                        bucket_name=resolved_bucket,
+                    )
+                except Exception as err:
+                    _log.warning(
+                        "Unable to fetch split blob gs://%s/%s for ZIP archive: %s",
+                        resolved_bucket,
+                        gcs_blob_path,
+                        err,
+                    )
+                    missing_blobs.append(f"gs://{resolved_bucket}/{gcs_blob_path}")
+                    continue
+
+                archive_path = f"{doc_type}/{output_filename}"
+                zf.writestr(archive_path, pdf_bytes)
+                document_type_counts[doc_type] += 1
+                archived_files.append(
+                    {
+                        "source_file": uploaded_name,
+                        "doc_type": doc_type,
+                        "archive_path": archive_path,
+                        "gcs_uri": f"gs://{resolved_bucket}/{gcs_blob_path}",
+                        "start_page": doc_info.get("start_page"),
+                        "end_page": doc_info.get("end_page"),
+                    }
+                )
+
+        summary = {
+            "processor_name": processor_name,
+            "processor_id": processor_id,
+            "processor_version_id": processor_version_id,
+            "bucket_name": resolved_bucket,
+            "group_name": resolved_group,
+            "uploaded_files": list(valid_files),
+            "total_output_files": len(archived_files),
+            "document_type_counts": dict(document_type_counts),
+            "files": archived_files,
+            "missing_blobs": missing_blobs,
+        }
+        zf.writestr("split_summary.json", json.dumps(summary, indent=2))
+
+    return summary
+
+
+def run_splitter_document_processor(
+    uploaded_filenames,
+    splitter_processor,
+    bucket_name=None,
+    group_name=None,
+    job_id=None,
+    dm=None,
+):
+    """
+    Runs GoogleDocumentProcessor from the installed ogrre-split package
+    exclusively on the newly uploaded files (files_to_run=uploaded_filenames,
+    require_explicit_files=True), ignoring all previously uploaded files in the bucket.
+    Packages the newly split PDFs into a downloadable ZIP organized by splitter label.
+    """
+    import datetime
+    import tempfile
+
+    if dm is None and job_id:
+        from ogrre.internal.data_manager import data_manager as dm
+
+    def _update_job(updates):
+        if job_id and dm is not None:
+            try:
+                dm.updateSplitterJob(job_id, updates)
+            except Exception as err:
+                _log.warning("Failed to update splitter job %s: %s", job_id, err)
+
+    try:
+        from google_document_processor import GoogleDocumentProcessor
+        from ogrre.internal.document_ai_client import (
+            _resolve_document_ai_service_account_path,
+        )
+
+        valid_files = [
+            os.path.basename(f.strip())
+            for f in (uploaded_filenames or [])
+            if isinstance(f, str) and f.strip()
+        ]
+        if not valid_files:
+            raise ValueError(
+                "uploaded_filenames must be a non-empty list of filenames to run the splitter processor."
+            )
+
+        project_id = str(os.getenv("PROJECT_ID") or "").strip()
+        if not project_id:
+            raise ValueError(
+                "PROJECT_ID environment variable is required to run the splitter processor."
+            )
+        location = str(os.getenv("LOCATION") or "us").strip()
+
+        credential_path = (
+            _resolve_document_ai_service_account_path()
+            or storage_api._resolve_service_account_path()
+            or ""
+        )
+        if credential_path and not os.path.isfile(credential_path):
+            credential_path = ""
+
+        resolved_bucket = (
+            (bucket_name or "").strip()
+            or os.getenv("SPLITTER_BUCKET_NAME", "texas_rrc").strip()
+            or "texas_rrc"
+        )
+        if group_name is None:
+            resolved_group = os.getenv("SPLITTER_GROUP_NAME", "T-1").strip() or None
+        else:
+            resolved_group = group_name.strip("/") or None
+
+        file_extension = os.getenv("SPLITTER_FILE_EXTENSION", ".pdf").strip() or ".pdf"
+        max_batch_size = int(os.getenv("SPLITTER_MAX_BATCH_SIZE", "5000"))
+        field_mask = (
+            os.getenv("SPLITTER_FIELD_MASK", "text,entities,pages.pageNumber").strip()
+            or "text,entities,pages.pageNumber"
+        )
+
+        processor_name = (
+            (splitter_processor or {}).get("Processor Name")
+            or (splitter_processor or {}).get("name")
+            or "Texas_RRC_Splitter"
+        )
+        processor_id = str(
+            (splitter_processor or {}).get("Processor ID")
+            or (splitter_processor or {}).get("processorId")
+            or ""
+        ).strip()
+        processor_version_id = str(
+            (splitter_processor or {}).get("Model ID")
+            or (splitter_processor or {}).get("modelId")
+            or ""
+        ).strip()
+        processor_labels = (splitter_processor or {}).get("processor_labels") or []
+
+        if not processor_id:
+            raise ValueError(
+                f"Splitter processor '{processor_name}' is missing a Processor ID."
+            )
+
+        _update_job({"status": "processing", "error": None})
+
+        _log.info(
+            "Starting GoogleDocumentProcessor splitter '%s' (id=%s, version=%s) on bucket='%s', group='%s' for explicit files=%s",
+            processor_name,
+            processor_id,
+            processor_version_id,
+            resolved_bucket,
+            resolved_group,
+            valid_files,
+        )
+
+        zip_storage_key = None
+        zip_filename = None
+        expires_at = None
+        summary = {
+            "total_output_files": 0,
+            "document_type_counts": {},
+        }
+
+        with tempfile.TemporaryDirectory(prefix="ogrre_splitter_") as local_out_dir:
+            doc_processor = GoogleDocumentProcessor(
+                name="OGRRESplitterProcessor",
+                credential_path=credential_path,
+                project_id=project_id,
+                bucket_name=resolved_bucket,
+                processor_name=processor_name,
+                processor_id=processor_id,
+                processor_version_id=processor_version_id,
+                group_name=resolved_group,
+                processor_type="splitter",
+                file_extension=file_extension,
+                location=location,
+                use_preprocessed_docs=False,
+                max_batch_size=max_batch_size,
+                local_out_dir=local_out_dir,
+                prev_processor_name=None,
+                label_from_prev_processor=None,
+                files_to_run=valid_files,
+                files_to_skip=None,
+                require_explicit_files=True,
+                update_files_to_skip_by_local=False,
+                update_files_to_skip_by_cloud=False,
+                field_mask=field_mask,
+                processor_labels=processor_labels,
+                configure_root_logger=False,
+            )
+
+            doc_processor.batch_process_documents_with_auto_batching(
+                deactivate_processor=True,
+                require_explicit_files=True,
+            )
+            doc_processor.split_documents(require_explicit_files=True)
+
+            if job_id:
+                timestamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+                    "%Y%m%d_%H%M%S"
+                )
+                zip_filename = f"{processor_name}_split_{timestamp}.zip"
+                local_zip_path = os.path.join(local_out_dir, zip_filename)
+                summary = _build_splitter_output_zip(
+                    local_out_dir=local_out_dir,
+                    valid_files=valid_files,
+                    resolved_bucket=resolved_bucket,
+                    resolved_group=resolved_group,
+                    processor_name=processor_name,
+                    processor_id=processor_id,
+                    processor_version_id=processor_version_id,
+                    file_extension=file_extension,
+                    zip_path=local_zip_path,
+                )
+                zip_storage_key = storage_api.get_export_storage_key(
+                    f"splitter_{job_id}", zip_filename
+                )
+                storage_api.upload_export_artifact(local_zip_path, zip_storage_key)
+                ttl_seconds = int(os.getenv("SPLITTER_ZIP_TTL_SECONDS", "86400"))
+                expires_at = time.time() + ttl_seconds
+
+        _update_job(
+            {
+                "status": "completed",
+                "total_output_files": summary.get("total_output_files", 0),
+                "document_type_counts": summary.get("document_type_counts", {}),
+                "zip_storage_key": zip_storage_key,
+                "zip_filename": zip_filename,
+                "completed_at": time.time(),
+                "expires_at": expires_at,
+                "error": None,
+            }
+        )
+
+        _log.info(
+            "Completed GoogleDocumentProcessor splitter '%s' for files=%s (outputs=%s)",
+            processor_name,
+            valid_files,
+            summary.get("total_output_files", 0),
+        )
+        return {
+            "job_id": job_id,
+            "processor_name": processor_name,
+            "processor_id": processor_id,
+            "processor_version_id": processor_version_id,
+            "bucket_name": resolved_bucket,
+            "group_name": resolved_group,
+            "files_processed": valid_files,
+            "total_output_files": summary.get("total_output_files", 0),
+            "document_type_counts": summary.get("document_type_counts", {}),
+            "zip_storage_key": zip_storage_key,
+            "zip_filename": zip_filename,
+        }
+    except Exception as exc:
+        _log.exception("Splitter job %s failed: %s", job_id, exc)
+        _update_job(
+            {
+                "status": "failed",
+                "error": str(exc),
+                "completed_at": time.time(),
+            }
+        )
+        raise
+

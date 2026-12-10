@@ -558,6 +558,103 @@ class DataManager:
             processor_list = DEFAULT_PROCESSORS
         return processor_list
 
+    def createSplittersList(self, user=None):
+        collaborator = self.getCollaboratorForUser(user)
+        _log.info(f"creating splitter processor list for {collaborator}")
+        if not hasattr(processor_api, "get_splitter_list"):
+            _log.warning(
+                "Installed ogrre_data_cleaning package does not expose processor_api.get_splitter_list"
+            )
+            return []
+        return processor_api.get_splitter_list(collaborator) or []
+
+    def getSplitterById(self, google_id=None, user=None):
+        if not google_id:
+            return None
+        for splitter in self.createSplittersList(user):
+            if splitter.get("Processor ID") == google_id or splitter.get("processorId") == google_id:
+                return splitter
+        return None
+
+    def getSplitterByName(self, processor_name=None, user=None):
+        if not processor_name:
+            return None
+        for splitter in self.createSplittersList(user):
+            if splitter.get("Processor Name") == processor_name or splitter.get("name") == processor_name:
+                return splitter
+        return None
+
+    def createSplitterJob(
+        self,
+        job_id,
+        user_info,
+        processor_name,
+        processor_id,
+        bucket_name,
+        group_name,
+        uploaded_files,
+    ):
+        now = time.time()
+        user_email = (
+            user_info.get("email") if isinstance(user_info, dict) else str(user_info or "")
+        ).lower()
+        team = None
+        if isinstance(user_info, dict):
+            team = user_info.get("default_team")
+        if not team and user_email and user_email != "anonymous":
+            team = self.getDefaultTeamForUser(user_email)
+
+        job_doc = {
+            "_id": str(job_id),
+            "job_id": str(job_id),
+            "status": "queued",
+            "user_email": user_email,
+            "team": team,
+            "processor_name": processor_name,
+            "processor_id": processor_id,
+            "bucket_name": bucket_name,
+            "group_name": group_name,
+            "uploaded_files": list(uploaded_files or []),
+            "total_output_files": 0,
+            "document_type_counts": {},
+            "zip_storage_key": None,
+            "zip_filename": None,
+            "error": None,
+            "created_at": now,
+            "updated_at": now,
+            "completed_at": None,
+            "expires_at": None,
+        }
+        self.db.splitter_jobs.insert_one(job_doc)
+        return self._serializeSplitterJob(job_doc)
+
+    def updateSplitterJob(self, job_id, updates):
+        if not job_id or not updates:
+            return None
+        payload = {**updates, "updated_at": time.time()}
+        self.db.splitter_jobs.update_one(
+            {"_id": str(job_id)},
+            {"$set": payload},
+        )
+        return self.getSplitterJob(job_id)
+
+    def getSplitterJob(self, job_id):
+        if not job_id:
+            return None
+        doc = self.db.splitter_jobs.find_one({"_id": str(job_id)})
+        if doc is None:
+            return None
+        return self._serializeSplitterJob(doc)
+
+    @staticmethod
+    def _serializeSplitterJob(doc):
+        if not doc:
+            return None
+        serialized = dict(doc)
+        serialized["job_id"] = str(serialized.get("job_id") or serialized.get("_id") or "")
+        serialized.pop("_id", None)
+        return serialized
+
     ## lock functions
     def lockRecord(self, record_id, user, release_previous_record=True):
         _log.info(f"{user} locking {record_id}")
@@ -2854,11 +2951,13 @@ class DataManager:
 
     def fetchProcessors(self, user):
         processor_list = self.createProcessorsList(user)
+        splitter_list = self.createSplittersList(user)
         return {
             "USE_DB_SCHEMAS": USE_DB_SCHEMAS,
             "USE_DB_PROCESSORS": USE_DB_PROCESSORS,
             "collaborator": self.getCollaboratorForUser(user),
             "processor_list": processor_list,
+            "splitter_list": splitter_list,
         }
 
     def fetchRoles(self, role_categories):

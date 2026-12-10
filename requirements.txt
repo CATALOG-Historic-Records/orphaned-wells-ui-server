@@ -21,3 +21,4 @@ requests==2.33.0
 uvicorn==0.27.0
 ogrre_data_cleaning @ git+https://github.com/CATALOG-Historic-Records/OGRRE_data_cleaning@01dff4115d26b5f6f968a9bcd46f19e260068489
 ogrre_embed @ git+https://github.com/CATALOG-Historic-Records/ogrre-embed.git@c6602f7b838bd0eadc2d4644c3947f2d15cfbac7
+ogrre-split @ git+https://github.com/CATALOG-Historic-Records/ogrre-split.git@88e3b82c707b2907210eb59bb8072a4dd0096847

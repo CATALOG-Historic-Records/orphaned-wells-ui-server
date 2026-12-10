@@ -1406,6 +1406,207 @@ async def upload_document(
             raise HTTPException(400, detail=f"Unable to process image file: {e}")
 
 
+@router.post("/upload_splitter_documents")
+async def upload_splitter_documents(
+    background_tasks: BackgroundTasks,
+    files: list[UploadFile] = File(...),
+    processor_id: Optional[str] = Form(None),
+    processor_name: Optional[str] = Form(None),
+    bucket_name: Optional[str] = Form(None),
+    group_name: Optional[str] = Form(None),
+    user_info: dict = Depends(authenticate),
+):
+    """Upload PDF document(s) into GCS at <SPLITTER_BUCKET_NAME>/Original Documents/<SPLITTER_GROUP_NAME>
+    and run GoogleDocumentProcessor strictly on the uploaded file(s).
+    """
+    user_email = (user_info.get("email") or "").lower()
+    if REQUIRE_AUTH and not data_manager.hasPermission(user_email, "upload_document"):
+        raise HTTPException(
+            403,
+            detail="You are not authorized to upload records. Please contact a team lead or project manager.",
+        )
+
+    collaborator = data_manager.getCollaboratorForUser(user_info)
+    if collaborator != "rrc":
+        raise HTTPException(
+            403,
+            detail="Splitter document upload is only available when the collaborator is RRC.",
+        )
+
+    splitter_processor = None
+    if processor_id:
+        splitter_processor = data_manager.getSplitterById(processor_id, user_info)
+    if splitter_processor is None and processor_name:
+        splitter_processor = data_manager.getSplitterByName(processor_name, user_info)
+    if splitter_processor is None:
+        splitter_list = data_manager.createSplittersList(user_info)
+        if len(splitter_list) == 1:
+            splitter_processor = splitter_list[0]
+    if splitter_processor is None:
+        raise HTTPException(
+            400,
+            detail="A valid splitter processor is required.",
+        )
+
+    if not files:
+        raise HTTPException(400, detail="At least one PDF file is required.")
+
+    file_names = []
+    file_bytes_list = []
+    for upload_file in files:
+        raw_name = os.path.basename((upload_file.filename or "").strip())
+        if not raw_name:
+            continue
+        _, ext = os.path.splitext(raw_name)
+        if ext.lower() != ".pdf":
+            raise HTTPException(
+                400,
+                detail=f"Only PDF files are supported for splitter processing (got '{raw_name}').",
+            )
+        content = await upload_file.read()
+        if not content:
+            raise HTTPException(400, detail=f"Uploaded file '{raw_name}' is empty.")
+        file_names.append(raw_name)
+        file_bytes_list.append(content)
+
+    if not file_names:
+        raise HTTPException(400, detail="At least one valid PDF file is required.")
+
+    resolved_bucket = (
+        (bucket_name or "").strip()
+        or os.getenv("SPLITTER_BUCKET_NAME", "texas_rrc").strip()
+        or "texas_rrc"
+    )
+    resolved_group = (
+        (group_name or "").strip("/")
+        if group_name is not None
+        else os.getenv("SPLITTER_GROUP_NAME", "T-1").strip("/")
+    )
+    target_folder = (
+        f"Original Documents/{resolved_group}" if resolved_group else "Original Documents"
+    )
+    try:
+        uploaded_urls = await storage_api.upload_splitter_files(
+            file_bytes_list=file_bytes_list,
+            file_names=file_names,
+            bucket_name=resolved_bucket,
+            folder=target_folder,
+        )
+    except ValueError as e:
+        raise HTTPException(400, detail=str(e))
+    except Exception as e:
+        _log.error(f"unable to upload splitter documents to GCS: {e}")
+        raise HTTPException(500, detail=f"Failed to upload splitter documents to GCS: {e}")
+
+    job_id = secrets.token_hex(12)
+    resolved_processor_name = (
+        splitter_processor.get("Processor Name") or splitter_processor.get("name")
+    )
+    resolved_processor_id = (
+        splitter_processor.get("Processor ID") or splitter_processor.get("processorId")
+    )
+    data_manager.createSplitterJob(
+        job_id=job_id,
+        user_info=user_info,
+        processor_name=resolved_processor_name,
+        processor_id=resolved_processor_id,
+        bucket_name=resolved_bucket,
+        group_name=resolved_group,
+        uploaded_files=file_names,
+    )
+
+    background_tasks.add_task(
+        batch_document_processing.run_splitter_document_processor,
+        uploaded_filenames=file_names,
+        splitter_processor=splitter_processor,
+        bucket_name=resolved_bucket,
+        group_name=resolved_group,
+        job_id=job_id,
+    )
+
+    return {
+        "job_id": job_id,
+        "status": "queued",
+        "bucket_name": resolved_bucket,
+        "folder": target_folder,
+        "processor_name": resolved_processor_name,
+        "processor_id": resolved_processor_id,
+        "uploaded_files": file_names,
+        "uploaded_uris": uploaded_urls,
+    }
+
+
+def _require_splitter_job(job_id: str, user_info: dict):
+    job = data_manager.getSplitterJob(job_id)
+    if job is None:
+        raise HTTPException(404, detail="Splitter job not found.")
+    if REQUIRE_AUTH:
+        user_email = (user_info.get("email") or "").lower()
+        job_owner = (job.get("user_email") or "").lower()
+        user_team = user_info.get("default_team")
+        job_team = job.get("team")
+        same_owner = bool(user_email and user_email == job_owner)
+        same_team = bool(user_team and job_team and user_team == job_team)
+        if not same_owner and not same_team:
+            raise HTTPException(
+                403,
+                detail="You are not authorized to access this splitter job.",
+            )
+    return job
+
+
+@router.get("/splitter_jobs/{job_id}")
+def get_splitter_job(
+    job_id: str,
+    user_info: dict = Depends(authenticate),
+):
+    """Fetch status and split summary metadata for a splitter job."""
+    return _require_splitter_job(job_id, user_info)
+
+
+@router.get("/splitter_jobs/{job_id}/download")
+def get_splitter_job_download(
+    job_id: str,
+    request: Request,
+    user_info: dict = Depends(authenticate),
+):
+    """Return a signed download URL for a completed splitter job's ZIP archive."""
+    job = _require_splitter_job(job_id, user_info)
+    status = job.get("status")
+    if status != "completed":
+        raise HTTPException(
+            409,
+            detail=f"Splitter job is not ready for download (current status: {status}).",
+        )
+    storage_key = job.get("zip_storage_key")
+    filename = job.get("zip_filename") or f"{job_id}.zip"
+    expires_at = job.get("expires_at")
+    if not storage_key:
+        raise HTTPException(404, detail="Splitter ZIP archive is not available.")
+    if expires_at is not None and time.time() >= expires_at:
+        raise HTTPException(410, detail="Splitter ZIP archive has expired.")
+
+    backend_url = str(request.base_url).rstrip("/")
+    download_url = storage_api.get_export_download_url(
+        storage_key,
+        filename=filename,
+        expires_at=expires_at,
+        job_id=job_id,
+        backend_url=backend_url,
+    )
+    if not download_url:
+        raise HTTPException(
+            500, detail="Unable to generate splitter ZIP download URL."
+        )
+
+    return {
+        "job_id": job_id,
+        "download_url": download_url,
+        "filename": filename,
+        "expires_at": expires_at,
+    }
+
+
 @router.post("/batch_process_documents/{rg_id}")
 async def batch_process_documents(
     rg_id: str,
