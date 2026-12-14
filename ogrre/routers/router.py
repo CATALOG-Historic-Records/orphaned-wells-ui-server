@@ -1409,6 +1409,7 @@ async def upload_document(
 
 @router.post("/upload_splitter_documents")
 async def upload_splitter_documents(
+    background_tasks: BackgroundTasks,
     files: list[UploadFile] = File(...),
     processor_id: Optional[str] = Form(None),
     processor_name: Optional[str] = Form(None),
@@ -1522,6 +1523,7 @@ async def upload_splitter_documents(
             dispatch_splitter_job,
             job_id,
             data_manager,
+            background_tasks=background_tasks,
         )
     except Exception as error:
         _log.exception("unable to dispatch splitter job %s", job_id)

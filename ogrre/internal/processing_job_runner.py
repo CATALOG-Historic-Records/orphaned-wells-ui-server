@@ -67,6 +67,29 @@ def _splitter_job_name(job_id):
     return f"ogrre-splitter-{job_id}"
 
 
+def _run_background_splitter_job(job_id, data_manager):
+    """Run a splitter job locally via FastAPI BackgroundTasks."""
+    try:
+        from ogrre.processing_worker import run_processing_job
+
+        run_processing_job(job_id, data_manager=data_manager, job_type="splitter")
+    except Exception as error:
+        _log.exception("local splitter worker failed job_id=%s", job_id)
+        try:
+            job = data_manager.getSplitterJob(job_id)
+            if job and job.get("status") not in ("completed", "failed"):
+                data_manager.updateSplitterJob(
+                    job_id,
+                    {
+                        "status": "failed",
+                        "error": str(error),
+                        "completed_at": time.time(),
+                    },
+                )
+        except Exception:
+            _log.exception("unable to save local splitter failure job_id=%s", job_id)
+
+
 def _processing_job_resources():
     cpu = os.getenv("PROCESSING_JOB_CPU_REQUEST", "1850m")
     memory = os.getenv("PROCESSING_JOB_MEMORY_REQUEST", "12Gi")
@@ -278,11 +301,31 @@ def dispatch_batch_processing_job(job_id, data_manager, background_tasks=None):
     return data_manager.getProcessingJob(job_id)
 
 
-def dispatch_splitter_job(job_id, data_manager):
-    """Dispatch a splitter job to a Kubernetes Job."""
+def dispatch_splitter_job(job_id, data_manager, background_tasks=None):
+    """Dispatch a splitter job to either FastAPI BackgroundTasks or a Kubernetes Job."""
+    mode = _processing_job_mode()
     job = data_manager.getSplitterJob(job_id)
     if job is None or job.get("status") not in ("queued", "dispatched"):
         return job
+
+    if mode == "background":
+        if background_tasks is None:
+            raise RuntimeError("background_tasks is required in background job mode")
+        data_manager.updateSplitterJob(
+            job_id,
+            {
+                "status": "dispatched",
+                "worker.mode": "background",
+            },
+        )
+        background_tasks.add_task(_run_background_splitter_job, job_id, data_manager)
+        return data_manager.getSplitterJob(job_id)
+
+    if mode != "kubernetes":
+        raise ValueError(
+            "PROCESSING_JOB_MODE must be 'background' for local development or "
+            "'kubernetes' for GKE deployments"
+        )
 
     namespace = os.getenv("PROCESSING_JOB_NAMESPACE")
     image = (
@@ -292,8 +335,8 @@ def dispatch_splitter_job(job_id, data_manager):
     )
     if not namespace or not image:
         raise RuntimeError(
-            "PROCESSING_JOB_NAMESPACE and PROCESSING_JOB_IMAGE are required to "
-            "dispatch splitter Kubernetes jobs"
+            "PROCESSING_JOB_NAMESPACE and PROCESSING_JOB_IMAGE are required in "
+            "kubernetes processing job mode"
         )
 
     job_name = job.get("worker", {}).get("kubernetes_job_name") or _splitter_job_name(
