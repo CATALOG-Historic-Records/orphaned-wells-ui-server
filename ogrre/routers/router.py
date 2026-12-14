@@ -42,6 +42,7 @@ from ogrre.internal import (
 )
 from ogrre.internal.processing_job_runner import (
     dispatch_batch_processing_job,
+    dispatch_splitter_job,
     reconcile_processing_job,
     processing_worker_has_stopped,
 )
@@ -1408,7 +1409,6 @@ async def upload_document(
 
 @router.post("/upload_splitter_documents")
 async def upload_splitter_documents(
-    background_tasks: BackgroundTasks,
     files: list[UploadFile] = File(...),
     processor_id: Optional[str] = Form(None),
     processor_name: Optional[str] = Form(None),
@@ -1472,16 +1472,12 @@ async def upload_splitter_documents(
     if not file_names:
         raise HTTPException(400, detail="At least one valid PDF file is required.")
 
-    resolved_bucket = (
-        (bucket_name or "").strip()
-        or os.getenv("SPLITTER_BUCKET_NAME", "texas_rrc").strip()
-        or "texas_rrc"
-    )
-    resolved_group = (
-        (group_name or "").strip("/")
-        if group_name is not None
-        else os.getenv("SPLITTER_GROUP_NAME", "T-1").strip("/")
-    )
+    try:
+        resolved_bucket = batch_document_processing.resolve_splitter_bucket(bucket_name)
+        resolved_group = batch_document_processing.resolve_splitter_group(group_name)
+    except ValueError as e:
+        raise HTTPException(400, detail=str(e))
+
     target_folder = (
         f"Original Documents/{resolved_group}" if resolved_group else "Original Documents"
     )
@@ -1505,32 +1501,42 @@ async def upload_splitter_documents(
     resolved_processor_id = (
         splitter_processor.get("Processor ID") or splitter_processor.get("processorId")
     )
+    resolved_processor_version_id = (
+        splitter_processor.get("Model ID") or splitter_processor.get("modelId")
+    )
+    resolved_processor_labels = splitter_processor.get("processor_labels") or []
     data_manager.createSplitterJob(
         job_id=job_id,
         user_info=user_info,
         processor_name=resolved_processor_name,
         processor_id=resolved_processor_id,
+        processor_version_id=resolved_processor_version_id,
+        processor_labels=resolved_processor_labels,
         bucket_name=resolved_bucket,
         group_name=resolved_group,
         uploaded_files=file_names,
     )
 
-    background_tasks.add_task(
-        batch_document_processing.run_splitter_document_processor,
-        uploaded_filenames=file_names,
-        splitter_processor=splitter_processor,
-        bucket_name=resolved_bucket,
-        group_name=resolved_group,
-        job_id=job_id,
-    )
+    try:
+        job = await run_in_threadpool(
+            dispatch_splitter_job,
+            job_id,
+            data_manager,
+        )
+    except Exception as error:
+        _log.exception("unable to dispatch splitter job %s", job_id)
+        raise HTTPException(
+            500, detail=f"Unable to start splitter job: {error}"
+        )
 
     return {
         "job_id": job_id,
-        "status": "queued",
+        "status": (job or {}).get("status", "queued"),
         "bucket_name": resolved_bucket,
         "folder": target_folder,
         "processor_name": resolved_processor_name,
         "processor_id": resolved_processor_id,
+        "processor_version_id": resolved_processor_version_id,
         "uploaded_files": file_names,
         "uploaded_uris": uploaded_urls,
     }

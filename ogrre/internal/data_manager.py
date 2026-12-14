@@ -571,14 +571,15 @@ class DataManager:
     def getSplitterById(self, google_id=None, user=None):
         if not google_id:
             return None
-        for splitter in self.createSplittersList(user):
-            if splitter.get("Processor ID") == google_id or splitter.get("processorId") == google_id:
-                return splitter
-        return None
+        collaborator = self.getCollaboratorForUser(user)
+        return processor_api.get_splitter_by_id(collaborator, google_id)
 
     def getSplitterByName(self, processor_name=None, user=None):
         if not processor_name:
             return None
+        collaborator = self.getCollaboratorForUser(user)
+        if hasattr(processor_api, "get_splitter_by_name"):
+            return processor_api.get_splitter_by_name(collaborator, processor_name)
         for splitter in self.createSplittersList(user):
             if splitter.get("Processor Name") == processor_name or splitter.get("name") == processor_name:
                 return splitter
@@ -593,6 +594,8 @@ class DataManager:
         bucket_name,
         group_name,
         uploaded_files,
+        processor_version_id=None,
+        processor_labels=None,
     ):
         now = time.time()
         user_email = (
@@ -612,9 +615,16 @@ class DataManager:
             "team": team,
             "processor_name": processor_name,
             "processor_id": processor_id,
+            "processor_version_id": processor_version_id,
+            "processor_labels": list(processor_labels or []),
             "bucket_name": bucket_name,
             "group_name": group_name,
             "uploaded_files": list(uploaded_files or []),
+            "worker": {
+                "mode": None,
+                "kubernetes_job_name": None,
+                "image": None,
+            },
             "total_output_files": 0,
             "document_type_counts": {},
             "zip_storage_key": None,

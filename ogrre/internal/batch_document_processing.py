@@ -1075,6 +1075,29 @@ def _parse_api_number(filename):
         return None
 
 
+def resolve_splitter_bucket(bucket_name=None):
+    """Resolve splitter GCS bucket: explicit bucket_name -> SPLITTER_BUCKET_NAME -> COLLABORATOR."""
+    resolved = (
+        (bucket_name or "").strip()
+        or os.getenv("SPLITTER_BUCKET_NAME", "").strip()
+        or os.getenv("COLLABORATOR", "").strip()
+    )
+    if not resolved:
+        raise ValueError(
+            "Splitter bucket name could not be resolved; set SPLITTER_BUCKET_NAME or COLLABORATOR."
+        )
+    return resolved
+
+
+def resolve_splitter_group(group_name=None):
+    """Resolve splitter group subfolder: explicit group_name -> SPLITTER_GROUP_NAME -> None."""
+    if group_name is not None:
+        cleaned = group_name.strip("/")
+        return cleaned or None
+    env_group = os.getenv("SPLITTER_GROUP_NAME", "").strip().strip("/")
+    return env_group or None
+
+
 def _build_splitter_output_zip(
     local_out_dir,
     valid_files,
@@ -1244,15 +1267,8 @@ def run_splitter_document_processor(
         if credential_path and not os.path.isfile(credential_path):
             credential_path = ""
 
-        resolved_bucket = (
-            (bucket_name or "").strip()
-            or os.getenv("SPLITTER_BUCKET_NAME", "texas_rrc").strip()
-            or "texas_rrc"
-        )
-        if group_name is None:
-            resolved_group = os.getenv("SPLITTER_GROUP_NAME", "T-1").strip() or None
-        else:
-            resolved_group = group_name.strip("/") or None
+        resolved_bucket = resolve_splitter_bucket(bucket_name)
+        resolved_group = resolve_splitter_group(group_name)
 
         file_extension = os.getenv("SPLITTER_FILE_EXTENSION", ".pdf").strip() or ".pdf"
         max_batch_size = int(os.getenv("SPLITTER_MAX_BATCH_SIZE", "5000"))
@@ -1261,11 +1277,11 @@ def run_splitter_document_processor(
             or "text,entities,pages.pageNumber"
         )
 
-        processor_name = (
+        processor_name = str(
             (splitter_processor or {}).get("Processor Name")
             or (splitter_processor or {}).get("name")
-            or "Texas_RRC_Splitter"
-        )
+            or ""
+        ).strip()
         processor_id = str(
             (splitter_processor or {}).get("Processor ID")
             or (splitter_processor or {}).get("processorId")
@@ -1278,6 +1294,8 @@ def run_splitter_document_processor(
         ).strip()
         processor_labels = (splitter_processor or {}).get("processor_labels") or []
 
+        if not processor_name:
+            raise ValueError("Splitter processor is missing a Processor Name.")
         if not processor_id:
             raise ValueError(
                 f"Splitter processor '{processor_name}' is missing a Processor ID."
