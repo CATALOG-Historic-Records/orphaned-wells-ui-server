@@ -6331,6 +6331,60 @@ class DataManager:
             json_fields_to_include["subattributes"].append("raw_text")
         return json_fields_to_include
 
+    @staticmethod
+    def _sortCsvTableColumns(table_columns):
+        """
+        Sort bracketed CSV table/subattribute column names by their table and
+        nested-table indices while preserving first-seen field order at each
+        level. Never raises if an index cannot be extracted.
+        """
+        if not table_columns:
+            return list(table_columns or [])
+
+        segment_re = re.compile(r"^(.*?)(?:_(\d+))?$")
+
+        def parse_column(column_name):
+            if not isinstance(column_name, str) or not column_name:
+                return [("", 0)]
+            parts = [part.rstrip("]") for part in column_name.split("[")]
+            parsed = []
+            for part in parts:
+                match = segment_re.match(part)
+                if match and match.group(2) is not None and match.group(1):
+                    try:
+                        parsed.append((match.group(1), int(match.group(2))))
+                        continue
+                    except ValueError:
+                        pass
+                parsed.append((part, 1))
+            return parsed
+
+        try:
+            parsed_columns = [(col, parse_column(col)) for col in table_columns]
+            base_path_order = {}
+            for _, parsed in parsed_columns:
+                for depth in range(len(parsed)):
+                    path = tuple(base for base, _ in parsed[: depth + 1])
+                    base_path_order.setdefault(path, len(base_path_order))
+
+            def sort_key(item):
+                _, parsed = item
+                return tuple(
+                    (
+                        base_path_order.get(
+                            tuple(base for base, _ in parsed[: depth + 1]),
+                            len(base_path_order),
+                        ),
+                        index,
+                    )
+                    for depth, (_, index) in enumerate(parsed)
+                )
+
+            return [col for col, _ in sorted(parsed_columns, key=sort_key)]
+        except Exception as e:
+            _log.warning(f"unable to sort CSV table columns: {e}")
+            return list(table_columns)
+
     def _formatRecordsForExport(
         self,
         records,
@@ -6505,7 +6559,8 @@ class DataManager:
                     record_attributes.append(record_attribute)
                 except Exception as e:
                     _log.info(f"unable to add {document_id}: {e}")
-            return record_attributes, attributes + subattributes + ["URL"]
+            sorted_subattributes = self._sortCsvTableColumns(subattributes)
+            return record_attributes, attributes + sorted_subattributes + ["URL"]
 
         export_fields = self._getExportFieldsToInclude(
             export_raw_values=export_raw_values
@@ -6536,8 +6591,16 @@ class DataManager:
             try:
                 record_attribute = {}
                 for document_attribute in document.get("attributesList", []):
-                    attribute_name = document_attribute["key"]
-                    if attribute_name in selectedColumns or keep_all_columns:
+                    original_attribute_name = document_attribute["key"]
+                    if (
+                        original_attribute_name in selectedColumns
+                        or keep_all_columns
+                    ):
+                        attribute_name = original_attribute_name
+                        i = 2
+                        while attribute_name in record_attribute:
+                            attribute_name = f"{original_attribute_name}_{i}"
+                            i += 1
                         record_attribute[attribute_name] = filter_export_attribute(
                             document_attribute
                         )

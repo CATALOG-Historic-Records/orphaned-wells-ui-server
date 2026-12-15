@@ -1,4 +1,6 @@
 import asyncio
+import csv
+import json
 import os
 import time
 import zipfile
@@ -726,3 +728,274 @@ def test_reviewed_records_endpoint_filters_pagination_and_csv(manager, export_pr
     csv_body = csv_resp.body.decode("utf-8")
     assert "well-001.pdf" in csv_body
     assert "well-002.pdf" in csv_body
+
+
+def test_json_export_preserves_duplicate_table_and_parent_attributes(
+    manager, tmp_path
+):
+    manager.db.record_groups.insert_one(
+        {
+            "_id": ObjectId(GROUP),
+            "name": "Fairway Labs",
+            "documentType": "Fairway",
+            "processorId": "test-processor",
+        }
+    )
+    record = {
+        "_id": ObjectId(),
+        "name": "Analytical-101",
+        "filename": "EQT_Analytical_Report2_101.png",
+        "record_group_id": GROUP,
+        "attributesList": [
+            {
+                "key": "project_name",
+                "value": "Stonewall Pre-Drill",
+                "subattributes": [],
+            },
+            {
+                "key": "sample",
+                "value": "",
+                "subattributes": [
+                    {
+                        "key": "test_name",
+                        "value": "Metals by Prep Method EPA 200.2",
+                        "subattributes": [],
+                    },
+                    {
+                        "key": "test_parameter",
+                        "value": "",
+                        "subattributes": [
+                            {"key": "analyte", "value": "Selenium", "subattributes": []}
+                        ],
+                    },
+                ],
+            },
+            {
+                "key": "sample",
+                "value": "",
+                "subattributes": [
+                    {
+                        "key": "test_name",
+                        "value": "Volatile Organic Compounds by EPA Method 8260B",
+                        "subattributes": [],
+                    },
+                    {
+                        "key": "test_parameter",
+                        "value": "",
+                        "subattributes": [
+                            {"key": "analyte", "value": "Benzene", "subattributes": []}
+                        ],
+                    },
+                ],
+            },
+            {
+                "key": "sample",
+                "value": "",
+                "subattributes": [
+                    {
+                        "key": "test_name",
+                        "value": "Wet Chemistry",
+                        "subattributes": [],
+                    }
+                ],
+            },
+        ],
+    }
+
+    # keep_all_columns=True preserves all duplicate keys with _2, _3 suffixes
+    json_path = manager.downloadRecords(
+        [record],
+        "json",
+        USER,
+        GROUP,
+        "record_group",
+        keep_all_columns=True,
+        output_filename=str(tmp_path / "all_cols"),
+    )
+    with open(json_path, encoding="utf-8") as f:
+        exported = json.load(f)
+
+    assert len(exported) == 1
+    row = exported[0]
+    assert row["project_name"]["value"] == "Stonewall Pre-Drill"
+    assert "sample" in row and "sample_2" in row and "sample_3" in row
+    assert row["sample"]["key"] == "sample"
+    assert row["sample_2"]["key"] == "sample"
+    assert row["sample_3"]["key"] == "sample"
+    assert (
+        row["sample"]["subattributes"][0]["value"]
+        == "Metals by Prep Method EPA 200.2"
+    )
+    assert (
+        row["sample_2"]["subattributes"][0]["value"]
+        == "Volatile Organic Compounds by EPA Method 8260B"
+    )
+    assert row["sample_3"]["subattributes"][0]["value"] == "Wet Chemistry"
+
+    # selectedColumns=["sample"] keeps all occurrences of "sample" and excludes others
+    filtered_path = manager.downloadRecords(
+        [record],
+        "json",
+        USER,
+        GROUP,
+        "record_group",
+        selectedColumns=["sample"],
+        keep_all_columns=False,
+        output_filename=str(tmp_path / "selected_cols"),
+    )
+    with open(filtered_path, encoding="utf-8") as f:
+        filtered = json.load(f)
+
+    assert len(filtered) == 1
+    filtered_row = filtered[0]
+    assert "project_name" not in filtered_row
+    assert "sample" in filtered_row
+    assert "sample_2" in filtered_row
+    assert "sample_3" in filtered_row
+
+
+def test_csv_export_sorts_table_and_nested_table_columns(manager, tmp_path):
+    manager.db.record_groups.insert_one(
+        {
+            "_id": ObjectId(GROUP),
+            "name": "Fairway Labs",
+            "documentType": "Fairway",
+            "processorId": "test-processor",
+        }
+    )
+
+    def make_sample(test_name, params):
+        subs = [{"key": "test_name", "value": test_name, "subattributes": []}]
+        for param in params:
+            subs.append(
+                {
+                    "key": "test_parameter",
+                    "value": "",
+                    "subattributes": [
+                        {"key": k, "value": v, "subattributes": []}
+                        for k, v in param.items()
+                    ],
+                }
+            )
+        return {"key": "sample", "value": "", "subattributes": subs}
+
+    # Record 1 introduces sample..sample_4 without mdl or note on sample_2
+    rec1 = {
+        "_id": ObjectId(),
+        "name": "Rec-1",
+        "filename": "rec1.png",
+        "record_group_id": GROUP,
+        "attributesList": [
+            {"key": "project_name", "value": "Proj A", "subattributes": []},
+            make_sample("S1", [{"analyte": "A1", "result": "1"}]),
+            make_sample("S2", [{"analyte": "B1", "result": "2"}]),
+            make_sample("S3", [{"analyte": "C1", "result": "3"}]),
+            make_sample("S4", [{"analyte": "D1", "result": "4"}]),
+        ],
+    }
+    # Record 2 adds a late-appearing column (mdl) on sample_2[test_parameter_2]
+    # and note on sample[test_parameter_2] AFTER sample_4 was already seen
+    rec2 = {
+        "_id": ObjectId(),
+        "name": "Rec-2",
+        "filename": "rec2.png",
+        "record_group_id": GROUP,
+        "attributesList": [
+            {"key": "project_name", "value": "Proj B", "subattributes": []},
+            make_sample(
+                "S1-b",
+                [
+                    {"analyte": "A1-b", "result": "10"},
+                    {"analyte": "A2-b", "result": "20", "note": "late-note"},
+                ],
+            ),
+            make_sample(
+                "S2-b",
+                [
+                    {"analyte": "B1-b", "result": "30"},
+                    {"analyte": "B2-b", "result": "40", "mdl": "0.5"},
+                ],
+            ),
+        ],
+    }
+
+    csv_path = manager.downloadRecords(
+        [rec1, rec2],
+        "csv",
+        USER,
+        GROUP,
+        "record_group",
+        keep_all_columns=True,
+        output_filename=str(tmp_path / "sorted_csv"),
+    )
+    with open(csv_path, encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames
+        rows = list(reader)
+
+    assert fieldnames[0] == "file"
+    assert fieldnames[1] == "project_name"
+    assert fieldnames[-1] == "URL"
+
+    table_cols = [c for c in fieldnames if "[" in c]
+    assert table_cols == [
+        "sample[test_name]",
+        "sample[test_parameter][analyte]",
+        "sample[test_parameter][result]",
+        "sample[test_parameter_2][analyte]",
+        "sample[test_parameter_2][result]",
+        "sample[test_parameter_2][note]",
+        "sample_2[test_name]",
+        "sample_2[test_parameter][analyte]",
+        "sample_2[test_parameter][result]",
+        "sample_2[test_parameter_2][analyte]",
+        "sample_2[test_parameter_2][result]",
+        "sample_2[test_parameter_2][mdl]",
+        "sample_3[test_name]",
+        "sample_3[test_parameter][analyte]",
+        "sample_3[test_parameter][result]",
+        "sample_4[test_name]",
+        "sample_4[test_parameter][analyte]",
+        "sample_4[test_parameter][result]",
+    ]
+
+    # Verify values remain aligned with reordered headers
+    assert rows[0]["sample_4[test_parameter][analyte]"] == "D1"
+    assert rows[1]["sample[test_parameter_2][note]"] == "late-note"
+    assert rows[1]["sample_2[test_parameter_2][mdl]"] == "0.5"
+
+
+def test_sort_csv_table_columns_generic_numeric_and_unindexed_fallback(manager):
+    cols = [
+        "casing_10[cement_stage_2][sacks]",
+        "casing_2[cement_stage_10][sacks]",
+        "casing_2[cement_stage_2][depth]",
+        "casing_2[cement_stage_2][sacks]",
+        "casing[cement_stage][depth]",
+        "casing[cement_stage][sacks]",
+        "casing_2[cement_stage][depth]",
+        # Unindexed / non-numeric suffix / malformed edge cases should not fail
+        "weird_table[field_abc]",
+        "no_brackets_col",
+        "_2[x]",
+        "",
+    ]
+    sorted_cols = manager._sortCsvTableColumns(cols)
+
+    # All columns preserved with no errors
+    assert len(sorted_cols) == len(cols)
+    assert set(sorted_cols) == set(cols)
+
+    # Numeric order (casing -> casing_2 -> casing_10, stage -> stage_2 -> stage_10)
+    casing_cols = [c for c in sorted_cols if c.startswith("casing")]
+    assert casing_cols == [
+        "casing[cement_stage][sacks]",
+        "casing[cement_stage][depth]",
+        "casing_2[cement_stage][depth]",
+        "casing_2[cement_stage_2][sacks]",
+        "casing_2[cement_stage_2][depth]",
+        "casing_2[cement_stage_10][sacks]",
+        "casing_10[cement_stage_2][sacks]",
+    ]
+
+
