@@ -994,3 +994,158 @@ def test_sort_csv_table_columns_generic_numeric_and_unindexed_fallback(manager):
         "casing_2[cement_stage_10][sacks]",
         "casing_10[cement_stage_2][sacks]",
     ]
+
+
+def test_csv_export_sorts_triply_nested_table_columns(manager, tmp_path):
+    """Verify end-to-end CSV export sorting for 3 nested table levels:
+    sample -> test_parameter -> qc_check -> leaf fields.
+    """
+    manager.db.record_groups.insert_one(
+        {
+            "_id": ObjectId(GROUP),
+            "name": "Fairway Labs Deep",
+            "documentType": "Fairway",
+            "processorId": "test-processor",
+        }
+    )
+
+    def make_qc_check(fields):
+        return {
+            "key": "qc_check",
+            "value": "",
+            "subattributes": [
+                {"key": k, "value": v, "subattributes": []}
+                for k, v in fields.items()
+            ],
+        }
+
+    def make_test_param(analyte, qc_checks):
+        subs = [{"key": "analyte", "value": analyte, "subattributes": []}]
+        subs.extend(make_qc_check(qc) for qc in qc_checks)
+        return {"key": "test_parameter", "value": "", "subattributes": subs}
+
+    def make_sample(test_name, params):
+        subs = [{"key": "test_name", "value": test_name, "subattributes": []}]
+        subs.extend(make_test_param(analyte, qcs) for analyte, qcs in params)
+        return {"key": "sample", "value": "", "subattributes": subs}
+
+    # Record 1 introduces sample, sample_2, sample_3 with 1 test_parameter and 1 qc_check each
+    rec1 = {
+        "_id": ObjectId(),
+        "name": "Deep-1",
+        "filename": "deep1.png",
+        "record_group_id": GROUP,
+        "attributesList": [
+            {"key": "project_name", "value": "Deep Proj 1", "subattributes": []},
+            make_sample("S1", [("Benzene", [{"metric": "RPD", "value": "5%"}])]),
+            make_sample("S2", [("Toluene", [{"metric": "RPD", "value": "4%"}])]),
+            make_sample("S3", [("Xylene", [{"metric": "RPD", "value": "3%"}])]),
+        ],
+    }
+    # Record 2 adds deeper repeated rows and a late-appearing 'flag' leaf on sample & sample_2
+    # AFTER sample_3 columns were already created by Record 1
+    rec2 = {
+        "_id": ObjectId(),
+        "name": "Deep-2",
+        "filename": "deep2.png",
+        "record_group_id": GROUP,
+        "attributesList": [
+            {"key": "project_name", "value": "Deep Proj 2", "subattributes": []},
+            make_sample(
+                "S1-b",
+                [
+                    (
+                        "Benzene-b",
+                        [
+                            {"metric": "RPD", "value": "2%"},
+                            {"metric": "Spike", "value": "98%", "flag": "OK"},
+                        ],
+                    ),
+                    (
+                        "Lead-b",
+                        [
+                            {"metric": "RPD", "value": "1%"},
+                            {"metric": "Spike", "value": "101%", "flag": "J"},
+                        ],
+                    ),
+                ],
+            ),
+            make_sample(
+                "S2-b",
+                [
+                    (
+                        "Toluene-b",
+                        [
+                            {"metric": "RPD", "value": "6%"},
+                            {"metric": "Spike", "value": "95%"},
+                        ],
+                    ),
+                    (
+                        "Arsenic-b",
+                        [
+                            {"metric": "RPD", "value": "7%"},
+                            {"metric": "Spike", "value": "92%", "flag": "U"},
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    }
+
+    csv_path = manager.downloadRecords(
+        [rec1, rec2],
+        "csv",
+        USER,
+        GROUP,
+        "record_group",
+        keep_all_columns=True,
+        output_filename=str(tmp_path / "triply_nested_csv"),
+    )
+    with open(csv_path, encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames
+        rows = list(reader)
+
+    assert fieldnames[0] == "file"
+    assert fieldnames[1] == "project_name"
+    assert fieldnames[-1] == "URL"
+
+    table_cols = [c for c in fieldnames if "[" in c]
+    assert table_cols == [
+        "sample[test_name]",
+        "sample[test_parameter][analyte]",
+        "sample[test_parameter][qc_check][metric]",
+        "sample[test_parameter][qc_check][value]",
+        "sample[test_parameter][qc_check_2][metric]",
+        "sample[test_parameter][qc_check_2][value]",
+        "sample[test_parameter][qc_check_2][flag]",
+        "sample[test_parameter_2][analyte]",
+        "sample[test_parameter_2][qc_check][metric]",
+        "sample[test_parameter_2][qc_check][value]",
+        "sample[test_parameter_2][qc_check_2][metric]",
+        "sample[test_parameter_2][qc_check_2][value]",
+        "sample[test_parameter_2][qc_check_2][flag]",
+        "sample_2[test_name]",
+        "sample_2[test_parameter][analyte]",
+        "sample_2[test_parameter][qc_check][metric]",
+        "sample_2[test_parameter][qc_check][value]",
+        "sample_2[test_parameter][qc_check_2][metric]",
+        "sample_2[test_parameter][qc_check_2][value]",
+        "sample_2[test_parameter_2][analyte]",
+        "sample_2[test_parameter_2][qc_check][metric]",
+        "sample_2[test_parameter_2][qc_check][value]",
+        "sample_2[test_parameter_2][qc_check_2][metric]",
+        "sample_2[test_parameter_2][qc_check_2][value]",
+        "sample_2[test_parameter_2][qc_check_2][flag]",
+        "sample_3[test_name]",
+        "sample_3[test_parameter][analyte]",
+        "sample_3[test_parameter][qc_check][metric]",
+        "sample_3[test_parameter][qc_check][value]",
+    ]
+
+    # Verify cell values align with the sorted triply-nested headers
+    assert rows[0]["sample_3[test_parameter][qc_check][value]"] == "3%"
+    assert rows[1]["sample[test_parameter_2][qc_check_2][flag]"] == "J"
+    assert rows[1]["sample_2[test_parameter_2][qc_check_2][flag]"] == "U"
+    assert rows[1]["sample_2[test_parameter][qc_check_2][value]"] == "95%"
+
