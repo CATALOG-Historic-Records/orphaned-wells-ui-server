@@ -730,9 +730,7 @@ def test_reviewed_records_endpoint_filters_pagination_and_csv(manager, export_pr
     assert "well-002.pdf" in csv_body
 
 
-def test_json_export_preserves_duplicate_table_and_parent_attributes(
-    manager, tmp_path
-):
+def test_json_export_preserves_duplicate_table_and_parent_attributes(manager, tmp_path):
     manager.db.record_groups.insert_one(
         {
             "_id": ObjectId(GROUP),
@@ -823,8 +821,7 @@ def test_json_export_preserves_duplicate_table_and_parent_attributes(
     assert row["sample_2"]["key"] == "sample"
     assert row["sample_3"]["key"] == "sample"
     assert (
-        row["sample"]["subattributes"][0]["value"]
-        == "Metals by Prep Method EPA 200.2"
+        row["sample"]["subattributes"][0]["value"] == "Metals by Prep Method EPA 200.2"
     )
     assert (
         row["sample_2"]["subattributes"][0]["value"]
@@ -997,5 +994,3 @@ def test_sort_csv_table_columns_generic_numeric_and_unindexed_fallback(manager):
         "casing_2[cement_stage_10][sacks]",
         "casing_10[cement_stage_2][sacks]",
     ]
-
-
