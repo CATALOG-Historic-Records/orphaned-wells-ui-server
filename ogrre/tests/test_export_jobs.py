@@ -1014,8 +1014,7 @@ def test_csv_export_sorts_triply_nested_table_columns(manager, tmp_path):
             "key": "qc_check",
             "value": "",
             "subattributes": [
-                {"key": k, "value": v, "subattributes": []}
-                for k, v in fields.items()
+                {"key": k, "value": v, "subattributes": []} for k, v in fields.items()
             ],
         }
 
@@ -1148,4 +1147,3 @@ def test_csv_export_sorts_triply_nested_table_columns(manager, tmp_path):
     assert rows[1]["sample[test_parameter_2][qc_check_2][flag]"] == "J"
     assert rows[1]["sample_2[test_parameter_2][qc_check_2][flag]"] == "U"
     assert rows[1]["sample_2[test_parameter][qc_check_2][value]"] == "95%"
-
