@@ -6339,7 +6339,7 @@ class DataManager:
         level. Never raises if an index cannot be extracted.
         """
         if not table_columns:
-            return list(table_columns or [])
+            return []
 
         segment_re = re.compile(r"^(.*?)(?:_(\d+))?$")
 
