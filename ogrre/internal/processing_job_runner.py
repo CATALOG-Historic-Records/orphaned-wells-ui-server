@@ -63,6 +63,33 @@ def _processing_job_name(job_id, attempt=0):
     return f"ogrre-batch-{job_id}{suffix}"
 
 
+def _splitter_job_name(job_id):
+    return f"ogrre-splitter-{job_id}"
+
+
+def _run_background_splitter_job(job_id, data_manager):
+    """Run a splitter job locally via FastAPI BackgroundTasks."""
+    try:
+        from ogrre.processing_worker import run_processing_job
+
+        run_processing_job(job_id, data_manager=data_manager, job_type="splitter")
+    except Exception as error:
+        _log.exception("local splitter worker failed job_id=%s", job_id)
+        try:
+            job = data_manager.getSplitterJob(job_id)
+            if job and job.get("status") not in ("completed", "failed"):
+                data_manager.updateSplitterJob(
+                    job_id,
+                    {
+                        "status": "failed",
+                        "error": str(error),
+                        "completed_at": time.time(),
+                    },
+                )
+        except Exception:
+            _log.exception("unable to save local splitter failure job_id=%s", job_id)
+
+
 def _processing_job_resources():
     cpu = os.getenv("PROCESSING_JOB_CPU_REQUEST", "1850m")
     memory = os.getenv("PROCESSING_JOB_MEMORY_REQUEST", "12Gi")
@@ -83,8 +110,19 @@ def _processing_job_resources():
     }
 
 
-def _kubernetes_job_manifest(job_id, image, attempt=0):
-    job_name = _processing_job_name(job_id, attempt)
+def _kubernetes_job_manifest(job_id, image, attempt=0, job_type="batch_document"):
+    if job_type == "splitter":
+        job_name = _splitter_job_name(job_id)
+        component = "splitter"
+        job_id_label = "ogrre.lbl.gov/splitter-job-id"
+        worker_args = ["--job-type", "splitter", "--job-id", job_id]
+    else:
+        job_name = _processing_job_name(job_id, attempt)
+        component = "processor"
+        job_id_label = "ogrre.lbl.gov/processing-job-id"
+        worker_args = ["--job-id", job_id] + (
+            ["--attempt", str(attempt)] if attempt else []
+        )
     return {
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -92,8 +130,8 @@ def _kubernetes_job_manifest(job_id, image, attempt=0):
             "name": job_name,
             "labels": {
                 "app.kubernetes.io/name": "orphaned-wells-ui-server",
-                "app.kubernetes.io/component": "processor",
-                "ogrre.lbl.gov/processing-job-id": job_id,
+                "app.kubernetes.io/component": component,
+                job_id_label: job_id,
             },
         },
         "spec": {
@@ -108,8 +146,8 @@ def _kubernetes_job_manifest(job_id, image, attempt=0):
                 "metadata": {
                     "labels": {
                         "app.kubernetes.io/name": "orphaned-wells-ui-server",
-                        "app.kubernetes.io/component": "processor",
-                        "ogrre.lbl.gov/processing-job-id": job_id,
+                        "app.kubernetes.io/component": component,
+                        job_id_label: job_id,
                     }
                 },
                 "spec": {
@@ -119,12 +157,11 @@ def _kubernetes_job_manifest(job_id, image, attempt=0):
                     "imagePullSecrets": [{"name": "dockerhub-pull"}],
                     "containers": [
                         {
-                            "name": "processor",
+                            "name": component,
                             "image": image,
                             "imagePullPolicy": "Always",
                             "command": ["python", "-m", "ogrre.processing_worker"],
-                            "args": ["--job-id", job_id]
-                            + (["--attempt", str(attempt)] if attempt else []),
+                            "args": worker_args,
                             "envFrom": [{"secretRef": {"name": "backend-runtime-env"}}],
                             "env": [
                                 {"name": "PROCESSING_JOB_MODE", "value": "worker"},
@@ -262,6 +299,92 @@ def dispatch_batch_processing_job(job_id, data_manager, background_tasks=None):
         )
         raise RuntimeError("Unable to start document processing worker") from error
     return data_manager.getProcessingJob(job_id)
+
+
+def dispatch_splitter_job(job_id, data_manager, background_tasks=None):
+    """Dispatch a splitter job to either FastAPI BackgroundTasks or a Kubernetes Job."""
+    mode = _processing_job_mode()
+    job = data_manager.getSplitterJob(job_id)
+    if job is None or job.get("status") not in ("queued", "dispatched"):
+        return job
+
+    if mode == "background":
+        if background_tasks is None:
+            raise RuntimeError("background_tasks is required in background job mode")
+        data_manager.updateSplitterJob(
+            job_id,
+            {
+                "status": "dispatched",
+                "worker.mode": "background",
+            },
+        )
+        background_tasks.add_task(_run_background_splitter_job, job_id, data_manager)
+        return data_manager.getSplitterJob(job_id)
+
+    if mode != "kubernetes":
+        raise ValueError(
+            "PROCESSING_JOB_MODE must be 'background' for local development or "
+            "'kubernetes' for GKE deployments"
+        )
+
+    namespace = os.getenv("PROCESSING_JOB_NAMESPACE")
+    image = (
+        job.get("worker", {}).get("image")
+        or os.getenv("PROCESSING_JOB_IMAGE")
+        or os.getenv("OGRRE_BACKEND_IMAGE")
+    )
+    if not namespace or not image:
+        raise RuntimeError(
+            "PROCESSING_JOB_NAMESPACE and PROCESSING_JOB_IMAGE are required in "
+            "kubernetes processing job mode"
+        )
+
+    job_name = job.get("worker", {}).get("kubernetes_job_name") or _splitter_job_name(
+        job_id
+    )
+    data_manager.updateSplitterJob(
+        job_id,
+        {
+            "status": "dispatched",
+            "worker.mode": "kubernetes",
+            "worker.kubernetes_job_name": job_name,
+            "worker.image": image,
+        },
+    )
+
+    try:
+        from kubernetes import client, config
+        from kubernetes.client.exceptions import ApiException
+
+        config.load_incluster_config()
+        api = client.BatchV1Api()
+        manifest = _kubernetes_job_manifest(job_id, image, job_type="splitter")
+        manifest["metadata"]["name"] = job_name
+        try:
+            api.create_namespaced_job(
+                namespace=namespace,
+                body=manifest,
+                _request_timeout=30,
+            )
+        except ApiException as error:
+            if error.status != 409:
+                raise
+            _log.info(
+                "splitter Job %s already exists in namespace %s", job_name, namespace
+            )
+    except Exception as error:
+        _log.exception("unable to dispatch Kubernetes splitter job %s", job_id)
+        data_manager.updateSplitterJob(
+            job_id,
+            {
+                "status": "failed",
+                "error": str(error),
+                "completed_at": time.time(),
+            },
+        )
+        raise RuntimeError("Unable to start splitter worker") from error
+
+    return data_manager.getSplitterJob(job_id)
 
 
 def reconcile_processing_job(job_id, data_manager):
