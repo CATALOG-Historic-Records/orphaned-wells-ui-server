@@ -1482,12 +1482,16 @@ async def upload_splitter_documents(
     target_folder = (
         f"Original Documents/{resolved_group}" if resolved_group else "Original Documents"
     )
+    from ogrre.internal.document_ai_client import _resolve_document_ai_service_account_path
+
+    splitter_service_file = _resolve_document_ai_service_account_path()
     try:
         uploaded_urls = await storage_api.upload_splitter_files(
             file_bytes_list=file_bytes_list,
             file_names=file_names,
             bucket_name=resolved_bucket,
             folder=target_folder,
+            service_file=splitter_service_file,
         )
     except ValueError as e:
         raise HTTPException(400, detail=str(e))

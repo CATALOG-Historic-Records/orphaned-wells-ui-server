@@ -182,6 +182,7 @@ async def upload_splitter_files(
     file_names,
     bucket_name=None,
     folder="Original Documents",
+    service_file=None,
 ):
     """
     Uploads one or more splitter input documents directly to the target GCS bucket/folder
@@ -203,6 +204,7 @@ async def upload_splitter_files(
             file_bytes,
             folder=clean_folder,
             bucket_name=clean_bucket,
+            service_file=service_file,
         )
         _log.info(
             f"uploaded splitter document to gs://{clean_bucket}/{clean_folder}/{file_name}: {url}"

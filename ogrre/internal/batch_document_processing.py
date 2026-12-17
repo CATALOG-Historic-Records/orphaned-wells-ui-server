@@ -1108,6 +1108,7 @@ def _build_splitter_output_zip(
     processor_version_id,
     file_extension,
     zip_path,
+    storage_service_key=None,
 ):
     """Build a ZIP archive organized into <doc_type>/ folders for the split outputs
     of `valid_files`, preserving whatever classification label the splitter assigned.
@@ -1167,6 +1168,7 @@ def _build_splitter_output_zip(
                     pdf_bytes = storage_api.download_file_bytes(
                         gcs_blob_path,
                         bucket_name=resolved_bucket,
+                        storage_service_key=storage_service_key,
                     )
                 except Exception as err:
                     _log.warning(
@@ -1237,7 +1239,7 @@ def run_splitter_document_processor(
                 _log.warning("Failed to update splitter job %s: %s", job_id, err)
 
     try:
-        from google_document_processor import GoogleDocumentProcessor
+        from ogrre_split.google_document_processor import GoogleDocumentProcessor
         from ogrre.internal.document_ai_client import (
             _resolve_document_ai_service_account_path,
         )
@@ -1371,6 +1373,7 @@ def run_splitter_document_processor(
                     processor_version_id=processor_version_id,
                     file_extension=file_extension,
                     zip_path=local_zip_path,
+                    storage_service_key=credential_path or None,
                 )
                 zip_storage_key = storage_api.get_export_storage_key(
                     f"splitter_{job_id}", zip_filename
